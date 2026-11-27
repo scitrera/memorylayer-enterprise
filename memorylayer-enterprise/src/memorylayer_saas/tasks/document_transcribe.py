@@ -13,6 +13,7 @@ Phase 2 of the distributed ingestion pipeline:
 - Update job progress to 40%
 """
 import base64
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -41,6 +42,14 @@ from memorylayer_saas.services.document.ingestion_service import _RENDER_BATCH_P
 # Reuse the single-source-of-truth embed RetryPolicy so the document_embed task
 # scheduled here retries across a multi-minute embed-backend outage.
 from memorylayer_saas.tasks.document_embed import build_embed_retry_policy
+from memorylayer_saas.services.document.transcription_recovery import (
+    RetryableTranscriptionError, transcribe_page, failure_message,
+)
+
+
+def build_transcribe_retry_policy():
+    return build_embed_retry_policy()
+
 
 
 class DocumentTranscribeTaskHandler(TaskHandlerPlugin):
@@ -70,6 +79,7 @@ class DocumentTranscribeTaskHandler(TaskHandlerPlugin):
         blob_storage = get_extension(EXT_BLOB_STORAGE_SERVICE, v)
         ingestion_service = get_document_ingestion_service(v)
 
+        failures = []
         try:
             doc = await storage.get_document(document_id, workspace_id)
             if not doc:
@@ -81,7 +91,7 @@ class DocumentTranscribeTaskHandler(TaskHandlerPlugin):
 
             # Identify pages needing transcription (PDF images without transcripts)
             pages_needing_transcription = [
-                p for p in pages if p.transcript is None and p.image_storage_path
+                p for p in pages if not (p.transcript or "").strip() and p.image_storage_path
             ]
 
             if pages_needing_transcription:
@@ -124,62 +134,95 @@ class DocumentTranscribeTaskHandler(TaskHandlerPlugin):
                             base64.b64encode(img_bytes).decode("ascii")
                         )
 
-                    page_results = await transcription.transcribe_pages(
-                        images_b64, system_prompt=system_prompt,
-                    )
+                    # Persist each result as it arrives; a slow sibling must not hide
+                    # completed work or make it vulnerable to a later worker restart.
+                    async def one_page(index):
+                        result = await transcribe_page(transcription, images_b64[index],
+                            batch[index], job_id, system_prompt)
+                        return index, result
 
-                    for page_result in page_results:
-                        req_idx = page_result.request_index
-                        if not (0 <= req_idx < len(batch)):
-                            continue
-                        page = batch[req_idx]
-                        page.transcript = page_result.content
-                        page.transcript_model = page_result.model
+                    async with asyncio.TaskGroup() as group:
+                        pending = [group.create_task(one_page(index)) for index in range(len(batch))]
+                        for finished in asyncio.as_completed(pending):
+                            req_idx, (page_result, attempt) = await finished
+                            page = batch[req_idx]
+                            page.transcript_attempts = attempt
+                            await storage.update_page(page.id, transcript_attempts=attempt)
+                            if page_result is None:
+                                failures.append({"page": page.page_no + 1, **attempt})
+                                continue
+                            page.transcript = page_result.content
+                            page.transcript_model = page_result.model
 
-                        # Store transcript to blob storage
-                        transcript_path = blob_storage.page_transcript_path(
-                            doc.workspace_id, doc.id, page.page_no,
-                        )
-                        await blob_storage.store_file(
-                            transcript_path,
-                            page.transcript.encode("utf-8"),
-                        )
+                            # Store transcript to blob storage
+                            transcript_path = blob_storage.page_transcript_path(
+                                doc.workspace_id, doc.id, page.page_no,
+                            )
+                            await blob_storage.store_file(
+                                transcript_path,
+                                page.transcript.encode("utf-8"),
+                            )
 
-                        # Figures carry no text, so the crop is the only
-                        # representation of them; the [figure N] markers in
-                        # the transcript above index these records.
-                        figures = await store_page_figures(
-                            blob_storage=blob_storage,
-                            workspace_id=doc.workspace_id,
-                            doc_id=doc.id,
-                            page_no=page.page_no,
-                            page_image_b64=images_b64[req_idx],
-                            regions=page_result.regions,
-                            captions=page_result.figure_captions,
-                            logger=ingestion_service.logger,
-                        )
+                            # Figures carry no text, so the crop is the only
+                            # representation of them; the [figure N] markers in
+                            # the transcript above index these records.
+                            figures = await store_page_figures(
+                                blob_storage=blob_storage,
+                                workspace_id=doc.workspace_id,
+                                doc_id=doc.id,
+                                page_no=page.page_no,
+                                page_image_b64=images_b64[req_idx],
+                                regions=page_result.regions,
+                                captions=page_result.figure_captions,
+                                logger=ingestion_service.logger,
+                            )
 
-                        # Update page record in DB. The figure records ride
-                        # in metadata so the stored crops are discoverable —
-                        # a blob nobody can enumerate is unfetchable.
-                        page_updates = {
-                            "transcript": page.transcript,
-                            "transcript_model": page.transcript_model,
-                        }
-                        layout = await store_page_layout(blob_storage=blob_storage,
-                            workspace_id=doc.workspace_id, doc_id=doc.id, page_no=page.page_no,
-                            page_image_b64=images_b64[req_idx], page=page_result)
-                        page.metadata = {k: v for k, v in (page.metadata or {}).items()
-                                         if k not in (PAGE_LAYOUT_METADATA_KEY, PAGE_FIGURES_METADATA_KEY)}
-                        if figures:
-                            page.metadata[PAGE_FIGURES_METADATA_KEY] = figures
-                        if layout:
-                            page.metadata[PAGE_LAYOUT_METADATA_KEY] = layout
-                        page_updates["metadata"] = page.metadata
-                        await storage.update_page(page.id, **page_updates)
+                            # Update page record in DB. The figure records ride
+                            # in metadata so the stored crops are discoverable —
+                            # a blob nobody can enumerate is unfetchable.
+                            page_updates = {
+                                "transcript": page.transcript,
+                                "transcript_model": page.transcript_model,
+                            }
+                            layout = await store_page_layout(blob_storage=blob_storage,
+                                workspace_id=doc.workspace_id, doc_id=doc.id, page_no=page.page_no,
+                                page_image_b64=images_b64[req_idx], page=page_result)
+                            page.metadata = {k: v for k, v in (page.metadata or {}).items()
+                                             if k not in (PAGE_LAYOUT_METADATA_KEY, PAGE_FIGURES_METADATA_KEY)}
+                            if figures:
+                                page.metadata[PAGE_FIGURES_METADATA_KEY] = figures
+                            if layout:
+                                page.metadata[PAGE_LAYOUT_METADATA_KEY] = layout
+                            page_updates["metadata"] = page.metadata
+                            await storage.update_page(page.id, **page_updates)
 
                     # Release this batch's image bytes before the next batch.
                     del images_b64
+
+            if failures:
+                retryable = all(f["retryable"] for f in failures)
+                page_numbers = [f["page"] for f in failures]
+                message = "OCR could not prepare page(s) " + ", ".join(map(str, page_numbers[:20])) + "."
+                message += " " + failure_message(failures[0]["code"])
+                message += " Retrying unresolved pages." if retryable else " Automatic retries exhausted; retry preparation or replace the affected file."
+                current = await storage.get_document(document_id, workspace_id)
+                metadata = dict(current.metadata or {})
+                metadata["preparation_error"] = {"phase": "transcribe", "retryable": retryable,
+                    "pages": page_numbers[:100], "message": message}
+                await storage.update_document(document_id, metadata=metadata,
+                    status=DocumentStatus.PROCESSING.value if retryable else DocumentStatus.FAILED.value)
+                await storage.update_job(job_id, status=JobStatus.RUNNING.value if retryable else JobStatus.FAILED.value,
+                    errors=[{"document_id": document_id, "error": message, "retryable": retryable}],
+                    **({"completed_at": datetime.now(timezone.utc)} if not retryable else {}))
+                if retryable:
+                    raise RetryableTranscriptionError(message)
+                return
+
+            # Remove recovered errors without overwriting newer document metadata.
+            current = await storage.get_document(document_id, workspace_id)
+            metadata = dict(current.metadata or {})
+            metadata.pop("preparation_error", None)
+            await storage.update_document(document_id, metadata=metadata)
 
             # Also update text/markdown pages that already have transcripts
             # (persisted in render phase without transcripts for these types)
@@ -210,6 +253,8 @@ class DocumentTranscribeTaskHandler(TaskHandlerPlugin):
                 retry_policy=build_embed_retry_policy(),
             )
 
+        except RetryableTranscriptionError:
+            raise
         except Exception as exc:
             ingestion_service.logger.error(
                 "Transcribe phase failed for document %s: %s",

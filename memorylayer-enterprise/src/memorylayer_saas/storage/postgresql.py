@@ -5549,6 +5549,8 @@ class PostgreSQLBackend(ColdTierStorageBackend):
                 raise ValueError("Document %s not found" % document_id)
 
             for key, value in updates.items():
+                # SQLAlchemy's inherited metadata attribute is not the JSONB column.
+                key = 'meta' if key == 'metadata' else key
                 if hasattr(doc_model, key):
                     # Convert enum values to strings for ORM storage
                     if isinstance(value, (DocumentStatus, DocumentEnrichmentStatus)):
@@ -5556,8 +5558,6 @@ class PostgreSQLBackend(ColdTierStorageBackend):
                     elif isinstance(value, DocumentExtractionOptions):
                         value = value.model_dump()
                     setattr(doc_model, key, value)
-                elif key == 'metadata' and hasattr(doc_model, 'meta'):
-                    doc_model.meta = value
                 else:
                     self.logger.warning(
                         "Skipping unknown document field: %s", key

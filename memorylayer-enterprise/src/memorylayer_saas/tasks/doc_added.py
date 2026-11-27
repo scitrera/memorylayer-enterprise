@@ -679,7 +679,10 @@ async def resume_at(
     # forward pipeline so a transient embed-backend outage is retried in-task
     # (imported lazily to avoid a tasks-package import cycle at module load).
     retry_policy = None
-    if next_task == "document_embed":
+    if next_task == "document_transcribe":
+        from memorylayer_saas.tasks.document_transcribe import build_transcribe_retry_policy
+        retry_policy = build_transcribe_retry_policy()
+    elif next_task == "document_embed":
         from memorylayer_saas.tasks.document_embed import build_embed_retry_policy
         retry_policy = build_embed_retry_policy()
 

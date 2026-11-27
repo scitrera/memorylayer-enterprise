@@ -146,7 +146,9 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
                 )
                 return
             outcome, fact_resumed = await self._verify_one(
-                v, storage, task_service, doc, ttl, 0, logger,
+                v, storage, task_service, doc, ttl,
+                int(v.environ(MEMORYLAYER_DOC_VERIFY_MAX_ATTEMPTS,
+                    default=DEFAULT_MEMORYLAYER_DOC_VERIFY_MAX_ATTEMPTS)) if payload.get("automatic") else 0, logger,
             )
             logger.info(
                 "doc_verify: on-demand doc %s — outcome=%s fact_resumed=%d",
@@ -247,7 +249,7 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
         # calling on-demand (max_attempts=0) bypasses this so a manual re-try
         # always proceeds regardless of the counter.
         if max_attempts > 0:
-            if meta.get("reconcile_terminal"):
+            if meta.get("reconcile_terminal") or meta.get("preparation_error", {}).get("retryable") is False:
                 logger.debug(
                     "doc_verify: doc %s already marked terminal — skip", doc.id,
                 )
@@ -290,6 +292,8 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
             if claimed:
                 # Increment and persist the cross-run attempt counter so the cap
                 # check above eventually fires for a permanently-broken doc.
+                meta.pop("reconcile_terminal", None)
+                meta.pop("preparation_error", None)
                 meta["reprocess_attempts"] = int(meta.get("reprocess_attempts", 0) or 0) + 1
                 await storage.update_document(doc.id, metadata=meta)
 
@@ -325,9 +329,10 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
         # store gap and the fact gap are independent). Best-effort.
         fact_resumed = 0
         try:
-            fact_resumed = await self._redrive_fact_gaps(
-                storage, task_service, doc, logger,
-            )
+            if gaps.flags and gaps.flags.decompose:
+                fact_resumed = await self._redrive_fact_gaps(
+                    storage, task_service, doc, logger,
+                )
         except Exception as exc:  # noqa: BLE001 - fact gaps must never fail a doc
             logger.warning(
                 "doc_verify: fact-gap re-drive failed for doc %s (best-effort): %s",

@@ -37,7 +37,9 @@ TASK_CLASS_LABELS = {
 
 
 class TaskClient(Protocol):
-    """Protocol matching the Aether client's create_task signature."""
+    """Aether async client operations used for legacy and acknowledged dispatch."""
+    async def _send_sync_op(self, message: Any, request_id: str, timeout: float) -> Any: ...
+
     async def create_task(
         self,
         *,
@@ -73,6 +75,7 @@ class SyncEngine:
         task_class: int = 0,
         initiated_by: Optional[str] = None,
         visibility: str = "workspace",
+        require_ack: bool = False,
     ) -> Optional[str]:
         """Emit a doc_added POOL task for a newly registered VFS entry.
 
@@ -106,6 +109,9 @@ class SyncEngine:
         from scitrera_aether_client import POOL
 
         task_id = f"dctask_{uuid4().hex[:12]}"
+        if require_ack:
+            import hashlib
+            task_id = "dctask_" + hashlib.sha256(msgpack_serialize([workspace_id, vfs_ref, content_hash])).hexdigest()[:24]
         payload_dict = {
             "vfs_ref": vfs_ref,
             "content_hash": content_hash,
@@ -130,15 +136,33 @@ class SyncEngine:
             metadata["initiated_by"] = initiated_by
 
         try:
-            await self._task_client.create_task(
-                task_type=_DOC_ADDED_TASK_TYPE,
-                workspace=workspace_id,
-                metadata=metadata,
-                payload=msgpack_serialize(payload_dict),
-                target_implementation=_TARGET_IMPLEMENTATION,
-                assignment_mode=POOL,
-                task_class=task_class,
-            )
+            if require_ack:
+                # Finalization must not acknowledge durable acceptance before Aether does.
+                # Retries after a lost response use the same request identity.
+                import hashlib
+                from scitrera_aether_client.proto import aether_pb2 as pb
+                request_id = str(uuid4())
+                key = hashlib.sha256(msgpack_serialize([workspace_id, vfs_ref, content_hash])).hexdigest()
+                request = pb.CreateTaskRequest(request_id=request_id,
+                    task_type=_DOC_ADDED_TASK_TYPE, workspace=workspace_id,
+                    metadata=metadata, payload=msgpack_serialize(payload_dict),
+                    target_implementation=_TARGET_IMPLEMENTATION, assignment_mode=POOL,
+                    task_class=task_class, idempotency_key="doc-added:" + key)
+                reply = await self._task_client._send_sync_op(
+                    pb.UpstreamMessage(create_task=request), request_id, 30.0)
+                if reply is None or not reply.success or not reply.task_id:
+                    return None
+                task_id = reply.task_id
+            else:
+                await self._task_client.create_task(
+                    task_type=_DOC_ADDED_TASK_TYPE,
+                    workspace=workspace_id,
+                    metadata=metadata,
+                    payload=msgpack_serialize(payload_dict),
+                    target_implementation=_TARGET_IMPLEMENTATION,
+                    assignment_mode=POOL,
+                    task_class=task_class,
+                )
             logger.info(
                 "Emitted doc_added task %s (vfs_ref=%s, workspace=%s)",
                 task_id, vfs_ref, workspace_id,

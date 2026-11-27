@@ -117,7 +117,8 @@ class DocumentRenderTaskHandler(TaskHandlerPlugin):
             # Attach the embed RetryPolicy only when scheduling document_embed
             # directly (transcribe-disabled skip); the transcribe phase attaches
             # it itself when it schedules embed.
-            retry_policy = build_embed_retry_policy() if next_phase == "document_embed" else None
+            from memorylayer_saas.tasks.document_transcribe import build_transcribe_retry_policy
+            retry_policy = build_embed_retry_policy() if next_phase == "document_embed" else build_transcribe_retry_policy()
             await task_service.schedule_task(
                 next_phase,
                 {

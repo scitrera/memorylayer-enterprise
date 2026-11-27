@@ -398,12 +398,12 @@ class TestDocumentRenderTaskHandler:
         storage.create_page.assert_called_once()
         # Progress updated to 20
         storage.update_job.assert_any_call("job_aaa000000001", progress_percent=20)
-        # Next phase scheduled (transcribe path carries no embed retry policy)
+        # Next phase has bounded recovery for transient OCR failures.
         task_service.schedule_task.assert_called_once_with(
             "document_transcribe",
             {"document_id": "doc_aaa000000001", "job_id": "job_aaa000000001", "workspace_id": "ws_test"},
             priority=3,
-            retry_policy=None,
+            retry_policy=build_embed_retry_policy(),
         )
 
     @pytest.mark.asyncio
@@ -533,7 +533,7 @@ class TestDocumentTranscribeTaskHandler:
         # Transcript stored to blob
         blob_storage.store_file.assert_called()
         # Page updated with transcript
-        update = next(call.kwargs for call in storage.update_page.call_args_list if call.args == ("page_001",))
+        update = next(call.kwargs for call in storage.update_page.call_args_list if call.args == ("page_001",) and "transcript" in call.kwargs)
         assert update["transcript"] == "Transcribed."
         assert update["transcript_model"] == "vlm-v1"
         layout = update["metadata"]["ocr_layout"]
@@ -579,39 +579,20 @@ class TestDocumentTranscribeTaskHandler:
         )
 
     @pytest.mark.asyncio
-    async def test_error_marks_failed_no_next_phase(self):
-        """Transcription failure marks doc/job as FAILED without scheduling document_embed."""
-        page = make_page(image_storage_path="/blobs/.../page_0000.png", transcript=None)
+    async def test_transport_error_leaves_job_retryable_and_does_not_advance(self):
+        page = make_page(image_storage_path="/blobs/page.png", transcript=None)
         storage = make_mock_storage(pages=[page], doc=make_document())
-        embed_client = make_mock_embed_client()
-        embed_client.transcribe_pages = AsyncMock(
-            side_effect=ConnectionError("Embed server offline")
-        )
-        ingestion_svc = make_mock_ingestion_service()
-
-        with patch_transcribe_handler(
-            storage=storage,
-            embed_client=embed_client,
-            ingestion_service=ingestion_svc,
-        ) as (storage, task_service, _, _, _):
-            handler = DocumentTranscribeTaskHandler()
-            await handler.handle(MagicMock(), PAYLOAD)
-
-        failed_doc_calls = [
-            c for c in storage.update_document.call_args_list
-            if c.kwargs.get("status") == DocumentStatus.FAILED.value
-        ]
-        assert len(failed_doc_calls) == 1
-
-        failed_job_calls = [
-            c for c in storage.update_job.call_args_list
-            if c.kwargs.get("status") == JobStatus.FAILED.value
-        ]
-        assert len(failed_job_calls) == 1
-        assert failed_job_calls[0].kwargs["errors"] == [
-            {"document_id": "doc_aaa000000001", "error": "Embed server offline"}
-        ]
-        task_service.schedule_task.assert_not_called()
+        embed = make_mock_embed_client()
+        embed.transcribe_pages.side_effect = TimeoutError("private endpoint details")
+        with patch_transcribe_handler(storage=storage, embed_client=embed) as (_, tasks, _, _, _):
+            from memorylayer_saas.services.document.transcription_recovery import RetryableTranscriptionError
+            with pytest.raises(RetryableTranscriptionError, match="Retrying unresolved"):
+                await DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD)
+        assert not any(c.kwargs.get("status") == "failed" for c in storage.update_document.call_args_list)
+        record = storage.update_page.call_args_list[0].kwargs["transcript_attempts"]
+        assert record["code"] == "ocr_timeout" and record["attempt"] == 1
+        assert "private" not in str(record)
+        tasks.schedule_task.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_error_no_pages(self):
@@ -1541,3 +1522,79 @@ class TestPipelineChaining:
             DocumentFinalizeTaskHandler,
         ]:
             assert handler_cls().get_schedule(v) is None
+
+from memorylayer_saas.tasks.document_embed import build_embed_retry_policy
+
+
+@pytest.mark.asyncio
+async def test_page_recovery_keeps_successes_and_retries_only_the_missing_page():
+    from memorylayer_saas.services.document.transcription_recovery import RetryableTranscriptionError
+    good = make_page(image_storage_path="/page0.png", transcript=None)
+    bad = make_page(image_storage_path="/page1.png", transcript=None)
+    bad.id, bad.page_no = "page_bad", 1
+    storage = make_mock_storage(pages=[good, bad], doc=make_document())
+    embed = make_mock_embed_client()
+    ok = embed.transcribe_pages.return_value
+    embed.transcribe_pages.side_effect = [ok, TimeoutError(), ok]
+    with patch_transcribe_handler(storage=storage, embed_client=embed) as (_, tasks, _, _, _):
+        with pytest.raises(RetryableTranscriptionError):
+            await DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD)
+        assert good.transcript and not bad.transcript
+        assert bad.transcript_attempts["attempt"] == 1
+        await DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD)
+        assert bad.transcript and bad.transcript_attempts["attempt"] == 2
+        assert embed.transcribe_pages.await_count == 3
+        tasks.schedule_task.assert_awaited_once()
+        assert all(len(c.args[0]) == 1 for c in embed.transcribe_pages.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_unusable_ocr_exhausts_a_persistent_page_budget_without_publishing_placeholder():
+    from memorylayer_saas.services.document.transcription_recovery import RetryableTranscriptionError
+    page = make_page(image_storage_path="/page0.png", transcript=None)
+    storage = make_mock_storage(pages=[page], doc=make_document())
+    embed = make_mock_embed_client()
+    embed.transcribe_pages.return_value = {"results": [{"page_index": 0, "success": False, "content": "failure marker"}]}
+    with patch_transcribe_handler(storage=storage, embed_client=embed) as (_, tasks, _, _, _):
+        for _ in range(5):
+            with pytest.raises(RetryableTranscriptionError):
+                await DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD)
+        await DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD)
+    assert page.transcript is None
+    assert page.transcript_attempts["attempt"] == 6
+    assert page.transcript_attempts["retryable"] is False
+    assert storage.update_document.call_args.kwargs["status"] == "failed"
+    assert storage.update_document.call_args.kwargs["metadata"]["preparation_error"]["retryable"] is False
+    tasks.schedule_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fast_page_is_saved_before_slow_sibling_finishes():
+    import asyncio
+    first = make_page(image_storage_path="/first.png", transcript=None)
+    second = make_page(image_storage_path="/second.png", transcript=None)
+    second.id, second.page_no = "slow", 1
+    storage = make_mock_storage(pages=[first, second], doc=make_document())
+    saved, release = asyncio.Event(), asyncio.Event()
+    async def update(page_id, **fields):
+        if page_id == first.id and fields.get("transcript"):
+            saved.set()
+    storage.update_page.side_effect = update
+    embed = make_mock_embed_client()
+    response, calls = embed.transcribe_pages.return_value, 0
+    async def transcribe(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2: await release.wait()
+        return response
+    embed.transcribe_pages.side_effect = transcribe
+    with patch_transcribe_handler(storage=storage, embed_client=embed):
+        task = asyncio.create_task(DocumentTranscribeTaskHandler().handle(MagicMock(), PAYLOAD))
+        try:
+            await asyncio.wait_for(saved.wait(), 1)
+            assert not task.done() and not second.transcript
+            release.set()
+            await task
+        finally:
+            if not task.done(): task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

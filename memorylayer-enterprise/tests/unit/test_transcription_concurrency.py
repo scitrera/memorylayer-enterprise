@@ -196,3 +196,21 @@ def test_backoff_honors_retry_after_then_falls_back_to_jittered_exponential():
     assert 1.0 <= provider._backoff_delay(2, _busy(503, {})) < 3.0
     # Jittered, so repeated calls must not all collide on one value.
     assert len({round(provider._backoff_delay(2, _busy(503, {})), 6) for _ in range(12)}) > 1
+
+
+@pytest.mark.asyncio
+async def test_separate_single_page_calls_share_the_cascade_limit():
+    from memorylayer_saas.services.transcription.provider import TranscriptionAttempt
+    active = peak = 0
+    async def transcribe(*args, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(.005)
+        active -= 1
+        return TranscriptionAttempt(provider="synthetic", model="test", success=True, content="text")
+    provider = MagicMock()
+    provider.transcribe_page = transcribe
+    cascade = CascadeTranscriber([provider], LOG, concurrency=2)
+    results = await asyncio.gather(*(cascade.transcribe_pages([IMAGE]) for _ in range(8)))
+    assert peak == 2 and all(len(result) == 1 for result in results)

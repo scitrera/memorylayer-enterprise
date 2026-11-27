@@ -13,7 +13,7 @@ from .provider import (
     OpenAIChatTranscriptionProvider,
     TranscriptionAttempt,
 )
-from .result import TranscribedPage
+from .result import TranscribedPage, TranscribedPages, safe_attempts
 
 
 class CascadeTranscriber:
@@ -40,6 +40,7 @@ class CascadeTranscriber:
         #: lane is one GPU shared with other lanes, and because fleet load is
         #: (worker replicas x this), which the proxy ceiling has to cover.
         self.concurrency = max(1, int(concurrency))
+        self._slots = asyncio.Semaphore(self.concurrency)
 
     async def connect(self) -> None:
         for provider in self.providers:
@@ -91,10 +92,9 @@ class CascadeTranscriber:
         preserves order, so ``request_index`` still lines up with the caller's
         batch.
         """
-        semaphore = asyncio.Semaphore(self.concurrency)
 
         async def run(index: int, image_b64: str):
-            async with semaphore:
+            async with self._slots:
                 return await self.transcribe_page(
                     image_b64, request_index=index, system_prompt=system_prompt,
                 )
@@ -103,9 +103,10 @@ class CascadeTranscriber:
             *(run(index, b64) for index, b64 in enumerate(images_b64))
         )
 
-        pages: list[TranscribedPage] = []
+        pages = TranscribedPages()
         failed = 0
         for index, (page, attempts) in enumerate(results):
+            pages.attempts[index] = safe_attempts(attempts)
             if page is not None:
                 pages.append(page)
             else:

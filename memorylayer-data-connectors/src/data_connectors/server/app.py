@@ -811,9 +811,8 @@ async def finalize_vfs_entry(vfs_ref: str, request: FinalizeVfsEntryReq, http_re
     Idempotency: the placeholder created by ``mint_upload_url`` starts with an
     empty ``content_hash``. We capture ``was_finalized`` from that signal at the
     top of the handler; a repeated FILE_UPLOAD_COMPLETE (browser retry, double
-    click, ws reconnect replay) therefore skips blob re-derivation and the
-    doc_added emit, returning the existing entry with 200 — so no duplicate
-    ingest task appears in the Background Tasks panel.
+    click, ws reconnect replay) skips blob re-derivation. Ingestion is retried
+    with a stable task idempotency key until its durable acknowledgement is saved.
     """
     assert _catalog is not None
     entry = await _vfs_entry_or_404(vfs_ref)
@@ -829,10 +828,9 @@ async def finalize_vfs_entry(vfs_ref: str, request: FinalizeVfsEntryReq, http_re
     # content_hash means a prior finalize already populated this entry.
     was_finalized = bool(entry.content_hash)
 
-    # Re-finalize: already populated, so skip blob re-derivation and the emit.
-    # Return the existing entry to keep the endpoint 200 + idempotent.
     if was_finalized:
-        return VfsEntryResponse(**entry.model_dump())
+        updated = await _ensure_upload_ingestion(entry, request, authority)
+        return VfsEntryResponse(**updated.model_dump())
 
     content_hash = request.content_hash
     size_bytes = request.size_bytes
@@ -904,7 +902,8 @@ async def finalize_vfs_entry(vfs_ref: str, request: FinalizeVfsEntryReq, http_re
 
     merged_metadata = dict(entry.metadata or {})
     if request.metadata:
-        merged_metadata.update(request.metadata)
+        merged_metadata.update({k: v for k, v in request.metadata.items()
+                                if k != "upload_ingestion_task_id"})
 
     updated = await _catalog.update(
         vfs_ref,
@@ -916,29 +915,31 @@ async def finalize_vfs_entry(vfs_ref: str, request: FinalizeVfsEntryReq, http_re
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"VFS entry not found: {vfs_ref}")
 
-    # skip_ingest commits the blob (the edge finalize + content_hash/size backfill above
-    # already ran) but suppresses the doc_added emit — for agent output artifacts that
-    # must resolve by vfs_ref (download/render) without ingesting into the knowledge base.
-    if _sync_engine is not None and not request.skip_ingest:
-        # Delayed import: keeps the Aether SDK off the module-load path.
-        from data_connectors.services.sync_engine import (
-            TASK_CLASS_BACKGROUND,
-            TASK_CLASS_BATCH,
-        )
-        filename = updated.source_path.split("/")[-1] if updated.source_path else "unknown"
-        initiated_by = authority.initiated_by if authority.enforced else request.initiated_by
-        task_class = TASK_CLASS_BATCH if initiated_by is not None else TASK_CLASS_BACKGROUND
-        await _sync_engine.emit_doc_added(
-            workspace_id=updated.workspace_id,
-            vfs_ref=updated.vfs_ref,
-            content_hash=content_hash,
-            connector_id=updated.connector_id,
-            filename_hint=filename,
-            task_class=task_class,
-            initiated_by=initiated_by,
-            visibility=request.visibility,
-        )
+    updated = await _ensure_upload_ingestion(updated, request, authority)
     return VfsEntryResponse(**updated.model_dump())
+
+
+async def _ensure_upload_ingestion(entry, request, authority):
+    """A saved blob and an acknowledged ingest task are separate durable states."""
+    if request.skip_ingest or entry.ml_doc_id or (entry.metadata or {}).get("upload_ingestion_task_id"):
+        return entry
+    if _sync_engine is None:
+        raise HTTPException(status_code=503, detail="Ingestion service unavailable; retry saving the file")
+    from data_connectors.services.sync_engine import TASK_CLASS_BACKGROUND, TASK_CLASS_BATCH
+    initiated_by = authority.initiated_by if authority.enforced else request.initiated_by
+    task_id = await _sync_engine.emit_doc_added(
+        workspace_id=entry.workspace_id, vfs_ref=entry.vfs_ref,
+        content_hash=entry.content_hash, connector_id=entry.connector_id,
+        filename_hint=entry.source_path.split("/")[-1],
+        task_class=TASK_CLASS_BATCH if initiated_by is not None else TASK_CLASS_BACKGROUND,
+        initiated_by=initiated_by, visibility=request.visibility, require_ack=True)
+    if not task_id:
+        raise HTTPException(status_code=503, detail="Ingestion was not acknowledged; retry saving the file")
+    updated = await _catalog.update(entry.vfs_ref,
+        metadata={**(entry.metadata or {}), "upload_ingestion_task_id": task_id})
+    if updated is None:
+        raise HTTPException(status_code=404, detail="File was removed while saving")
+    return updated
 
 
 @app.get("/v1/vfs/entries/{vfs_ref}", response_model=VfsEntryResponse)

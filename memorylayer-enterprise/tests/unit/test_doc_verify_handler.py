@@ -588,3 +588,34 @@ class TestDocVerifyCapAndHeal:
         # On-demand always claims + resumes regardless of reprocess_attempts.
         storage.try_claim_document.assert_awaited_once()
         ts.schedule_task.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_automatic_single_doc_recovery_cannot_bypass_terminal_marker(automatic):
+    doc = _make_doc(status=DocumentStatus.FAILED, page_count=1,
+                    metadata={"preparation_error": {"retryable": False}, "reprocess_attempts": 1})
+    storage = _make_storage(pages=[_complete_page()], mem_page_ids=set(), get_document=lambda *a: doc)
+    ts = _make_task_service()
+    with _patch_exts(storage, ts):
+        await DocVerifyTaskHandler().handle(_make_v(), {"workspace_id": "ws_test", "document_id": "doc1", "automatic": automatic})
+    if automatic:
+        storage.try_claim_document.assert_not_awaited()
+        ts.schedule_task.assert_not_called()
+    else:
+        storage.try_claim_document.assert_awaited_once()
+        updates = [c.kwargs["metadata"] for c in storage.update_document.call_args_list if "metadata" in c.kwargs]
+        assert updates and "preparation_error" not in updates[0]
+
+
+@pytest.mark.asyncio
+async def test_recovery_respects_disabled_fact_decomposition():
+    doc = _make_doc(status=DocumentStatus.PARTIAL, page_count=1,
+        metadata={"ingest_flags": {"transcribe": True, "chat_ingest": False, "visual_tokenizer": False, "decompose": False}})
+    storage = _make_storage(pages=[_complete_page()], mem_page_ids={"page_a"}, get_document=lambda *a: doc)
+    task_service = _make_task_service()
+    handler = DocVerifyTaskHandler()
+    handler._redrive_fact_gaps = AsyncMock()
+    with _patch_exts(storage, task_service):
+        await handler.handle(_make_v(), {"workspace_id": "ws_test", "document_id": "doc1", "automatic": True})
+    handler._redrive_fact_gaps.assert_not_awaited()

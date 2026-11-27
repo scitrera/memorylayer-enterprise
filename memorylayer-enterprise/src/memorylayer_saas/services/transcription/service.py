@@ -30,7 +30,7 @@ from .captions import FigureCaptioner
 from .cascade import CascadeTranscriber
 from .figures import crop_figures
 from .regions import render_transcript
-from .result import TranscribedPage, pages_from_embed_server_response
+from .result import TranscribedPage, TranscribedPages, pages_from_embed_server_response
 
 
 class TranscriptionService(ABC):
@@ -125,8 +125,9 @@ class DirectTranscriptionService(TranscriptionService):
             return pages
         # Pages captioned in parallel; each page's figures are bounded by the
         # captioner's own semaphore, so total LLM concurrency stays capped.
-        return list(
-            await asyncio.gather(*(self._caption_page(page, images_b64) for page in pages))
+        return TranscribedPages(
+            await asyncio.gather(*(self._caption_page(page, images_b64) for page in pages)),
+            attempts=getattr(pages, "attempts", {}),
         )
 
     async def _caption_page(

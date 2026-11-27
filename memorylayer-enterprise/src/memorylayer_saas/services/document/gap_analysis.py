@@ -92,6 +92,7 @@ class DocumentGaps:
     page_count: int = 0
     pages_with_transcript: int = 0
     pages_missing_transcript: list[str] = field(default_factory=list)
+    missing_transcript_pages: list[int] = field(default_factory=list)
     pages_missing_image_embed: list[str] = field(default_factory=list)
     pages_missing_text_embedding: list[str] = field(default_factory=list)
     pages_missing_multivector: list[str] = field(default_factory=list)
@@ -340,7 +341,7 @@ def _gaps_from_pages(
 
     for page in pages:
         pid = page.id
-        has_transcript = bool(page.transcript)
+        has_transcript = bool((page.transcript or "").strip())
         if has_transcript:
             pages_with_transcript += 1
 
@@ -390,6 +391,7 @@ def _gaps_from_pages(
         and has_any_memory
     )
 
+    missing_transcript_ids = set(pages_missing_transcript)
     return DocumentGaps(
         document_id=doc.id,
         has_pages=has_pages,
@@ -398,6 +400,7 @@ def _gaps_from_pages(
         page_count=len(pages),
         pages_with_transcript=pages_with_transcript,
         pages_missing_transcript=pages_missing_transcript,
+        missing_transcript_pages=[p.page_no + 1 for p in pages if p.id in missing_transcript_ids],
         pages_missing_image_embed=pages_missing_image_embed,
         pages_missing_text_embedding=pages_missing_text_embedding,
         pages_missing_multivector=pages_missing_multivector,

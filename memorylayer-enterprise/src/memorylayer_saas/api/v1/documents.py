@@ -250,6 +250,10 @@ class DocumentPageStatus(BaseModel):
     """
 
     document_id: str
+    filename: str = ""
+    preparation_error: dict[str, Any] = Field(default_factory=dict)
+    recovery_exhausted: bool = False
+    missing_transcript_pages: list[int] = Field(default_factory=list)
     ingestion_status: Optional[str] = Field(None, description="Document lifecycle status; a failed document is not actively preparing")
     is_complete: bool
     first_missing_phase: Optional[str] = None
@@ -893,11 +897,16 @@ async def get_pages_status(
 
         gaps = await analyze_documents_gaps(v, storage_backend, docs)
 
+        by_id = {doc.id: doc for doc in docs}
         lifecycle = {doc.id: getattr(doc.status, "value", doc.status) for doc in docs}
         documents = [
             DocumentPageStatus(
                 document_id=g.document_id,
                 ingestion_status=lifecycle.get(g.document_id),
+                filename=getattr(by_id[g.document_id], "filename", ""),
+                missing_transcript_pages=getattr(g, "missing_transcript_pages", [])[:100],
+                preparation_error=(getattr(by_id[g.document_id], "metadata", {}) or {}).get("preparation_error", {}),
+                recovery_exhausted=bool((getattr(by_id[g.document_id], "metadata", {}) or {}).get("reconcile_terminal")),
                 is_complete=g.is_complete,
                 first_missing_phase=g.first_missing_phase,
                 expected_page_count=g.expected_page_count,
@@ -1658,6 +1667,7 @@ async def reverify_document(
     workspace_id: Optional[str] = Query(
         None, description="Workspace of the document (defaults to the caller's context workspace)"
     ),
+    automatic: bool = Query(False, description="Recover with the automatic retry cap enforced"),
     auth_service: AuthenticationService = Depends(get_auth_service),
     authz_service: AuthorizationService = Depends(get_authz_service),
     task_service: TaskService = Depends(get_task_service),
@@ -1685,7 +1695,7 @@ async def reverify_document(
 
         task_id = await task_service.schedule_task(
             "doc_verify",
-            {"workspace_id": ws, "document_id": document_id},
+            {"workspace_id": ws, "document_id": document_id, **({"automatic": True} if automatic is True else {})},
             metadata={"bg_kind": "doc_verify", "visibility": "workspace", "title": "Reprocessing document"},
         )
         logger.info(

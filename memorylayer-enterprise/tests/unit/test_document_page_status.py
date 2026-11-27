@@ -15,10 +15,10 @@ from memorylayer_server.models.document import DocumentStatus
 @pytest.mark.asyncio
 @pytest.mark.parametrize('state', list(DocumentStatus))
 async def test_page_status_exposes_lifecycle_and_preserves_gaps(monkeypatch, state):
-    storage = SimpleNamespace(get_documents=AsyncMock(return_value=[SimpleNamespace(id='doc', status=state)]))
+    storage = SimpleNamespace(get_documents=AsyncMock(return_value=[SimpleNamespace(id='doc', status=state, filename='report.pdf', metadata={'preparation_error': {'retryable': False, 'pages': [3], 'message': 'OCR exhausted'}})]))
     monkeypatch.setattr(documents, 'get_extension', lambda *args: storage)
     gaps = [SimpleNamespace(document_id='doc', is_complete=False, first_missing_phase='transcribe',
-        expected_page_count=3, page_count=3, pages_with_transcript=0, flags=None)]
+        expected_page_count=3, page_count=3, pages_with_transcript=0, flags=None, missing_transcript_pages=[1, 2, 3])]
     monkeypatch.setattr(gap_analysis, 'analyze_documents_gaps', AsyncMock(return_value=gaps))
     auth = SimpleNamespace(build_context=AsyncMock(return_value=SimpleNamespace(workspace_id='workspace')))
     authz = SimpleNamespace(require_authorization=AsyncMock())
@@ -28,6 +28,9 @@ async def test_page_status_exposes_lifecycle_and_preserves_gaps(monkeypatch, sta
     present, missing = result.documents
     assert present.ingestion_status == state.value
     assert present.first_missing_phase == 'transcribe'
+    assert present.filename == 'report.pdf'
+    assert present.preparation_error['retryable'] is False
+    assert present.missing_transcript_pages == [1, 2, 3]
     assert present.page_count == 3 and present.pages_with_transcript == 0
     assert missing.ingestion_status == 'missing' and not missing.is_complete
     assert not result.is_complete

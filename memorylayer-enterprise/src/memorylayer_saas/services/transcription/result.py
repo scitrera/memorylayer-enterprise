@@ -63,6 +63,40 @@ class TranscribedPage:
         return tuple(r for r in self.regions if r.is_figure)
 
 
+class TranscribedPages(list[TranscribedPage]):
+    """Successful transcripts plus safe per-request provider diagnostics, including failures."""
+    def __init__(self, pages=(), *, attempts=None):
+        super().__init__(pages)
+        self.attempts = attempts or {}
+
+
+def safe_attempts(attempts):
+    """Retain classifications and counts, never provider error strings or source content."""
+    results = []
+    for attempt in attempts[:16]:
+        get = attempt.get if isinstance(attempt, dict) else lambda k, default=None: getattr(attempt, k, default)
+        error = str(get("error") or "").lower()
+        reason = str(get("finish_reason") or "unknown")
+        code = ""
+        if not get("success", False):
+            if "token limit" in error or reason in {"length", "max_tokens"}:
+                code = "token_limit"
+            elif "timeout" in error or "timed out" in error:
+                code = "timeout"
+            elif "empty" in error:
+                code = "empty_output"
+            elif "repet" in error:
+                code = "repetitive_output"
+            else:
+                code = "provider_failure"
+        results.append({"provider": str(get("provider") or "")[:128],
+            "model": str(get("model") or "")[:128], "success": bool(get("success", False)),
+            "finish_reason": reason if reason in {"stop", "length", "max_tokens", "end_turn", "error", "unknown"} else "other",
+            "code": code, "latency_ms": get("latency_ms", 0),
+            "tokens_in": get("tokens_in", 0), "tokens_out": get("tokens_out", 0)})
+    return results
+
+
 def pages_from_embed_server_response(result: dict) -> list[TranscribedPage]:
     """Extract the successfully transcribed pages from a ``/v1/transcribe`` body.
 
@@ -78,11 +112,16 @@ def pages_from_embed_server_response(result: dict) -> list[TranscribedPage]:
     Malformed or non-dict entries are skipped rather than raising: one bad page
     in a batch should not fail the whole document.
     """
-    pages: list[TranscribedPage] = []
+    pages = TranscribedPages()
     for entry in result.get("results") or ():
-        if not isinstance(entry, dict) or not entry.get("success"):
+        if not isinstance(entry, dict):
             continue
         index = entry.get("page_index")
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            attempts = entry.get("attempts")
+            pages.attempts[index] = safe_attempts(attempts) if isinstance(attempts, list) else []
+        if not entry.get("success"):
+            continue
         content = entry.get("content")
         regions = []
         raw = entry.get("raw_content")

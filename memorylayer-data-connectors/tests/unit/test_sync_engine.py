@@ -237,3 +237,16 @@ class TestSyncProvider:
 
         assert result["discovered"] == 2
         assert result["synced"] == 1  # h1 was deduped
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_emit_retries_with_stable_idempotency_key(engine, mock_task_client):
+    from types import SimpleNamespace
+    mock_task_client._send_sync_op = AsyncMock(side_effect=[None, SimpleNamespace(success=True, task_id="accepted")])
+    args = dict(workspace_id="ws", vfs_ref="vfs", content_hash="hash", connector_id="manual", filename_hint="test.pdf", require_ack=True)
+    assert await engine.emit_doc_added(**args) is None
+    assert await engine.emit_doc_added(**args) == "accepted"
+    first, second = [c.args[0].create_task for c in mock_task_client._send_sync_op.await_args_list]
+    assert first.idempotency_key == second.idempotency_key and first.idempotency_key
+    assert first.metadata == second.metadata
+    assert first.payload == second.payload

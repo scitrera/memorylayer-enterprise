@@ -136,3 +136,14 @@ def test_deepseek_grounded_layout_uses_the_same_region_contract():
         "output_contract": "deepseek_ocr", "raw_content": raw, "model_used": "deepseek-ai/DeepSeek-OCR-2"}))
     assert len(pages) == 1 and pages[0].regions
     assert "125" in pages[0].content and pages[0].model == "deepseek-ai/DeepSeek-OCR-2"
+
+
+def test_failed_provider_diagnostics_survive_without_error_strings_or_content():
+    pages = pages_from_embed_server_response({"results": [{"page_index": 0, "success": False,
+        "content": "do not persist", "attempts": [{"provider": "synthetic", "model": "ocr",
+        "success": False, "finish_reason": "length", "error": "Token limit reached https://private/?secret=hidden",
+        "tokens_out": 8000}]}]})
+    assert pages == []
+    detail = pages.attempts[0][0]
+    assert detail["code"] == "token_limit" and detail["tokens_out"] == 8000
+    assert "secret" not in str(detail) and "content" not in detail

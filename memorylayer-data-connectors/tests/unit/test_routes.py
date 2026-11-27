@@ -543,3 +543,21 @@ class TestStorageUsage:
         assert body["apparent_bytes"] == 1000  # 300 blobgw objects + 700 mlfs slices
         assert body["file_logical_bytes"] == 640
         assert body["dedup_ratio"] == 1000 / 250  # apparent / deduped
+
+
+def test_finalize_retries_ingestion_after_lost_ack_without_losing_saved_file(client):
+    response = client.post("/v1/vfs/entries", json={"workspace_id": "ws-test", "connector_id": "manual_upload", "source_path": "/synthetic.pdf", "content_hash": ""})
+    assert response.status_code in (200, 201)
+    ref = response.json()["vfs_ref"]
+    with patch("data_connectors.server.app._sync_engine.emit_doc_added", new_callable=AsyncMock) as emit:
+        emit.side_effect = [None, "confirmed-task"]
+        body = {"content_hash": "synthetic-hash", "size_bytes": 10}
+        failed = client.post(f"/v1/vfs/entries/{ref}/finalize", json=body)
+        assert failed.status_code == 503
+        retry = client.post(f"/v1/vfs/entries/{ref}/finalize", json=body)
+        assert retry.status_code == 200
+        assert retry.json()["content_hash"] == "synthetic-hash"
+        assert retry.json()["metadata"]["upload_ingestion_task_id"] == "confirmed-task"
+        assert client.post(f"/v1/vfs/entries/{ref}/finalize", json=body).status_code == 200
+        assert emit.await_count == 2
+        assert all(c.kwargs["require_ack"] for c in emit.await_args_list)
