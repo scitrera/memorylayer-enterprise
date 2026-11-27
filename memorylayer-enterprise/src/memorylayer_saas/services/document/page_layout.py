@@ -38,6 +38,8 @@ def layout_metadata(page, image_data: bytes) -> dict:
     return {"version": 1, "coordinate_space": "normalized_0_1", "image_sha256": image_hash,
             "image_width": width, "image_height": height, "transcript_sha256": sha(page.content.encode()),
             "model": page.model, "provider": page.provider, "output_contract": page.output_contract,
+            "ocr_rotation_degrees": page.rotation_degrees,
+            "raw_ocr_coordinate_space": "rotated_image" if page.rotation_degrees else "original_image",
             "regions": regions}
 
 

@@ -29,6 +29,7 @@ from logging import Logger
 from .captions import FigureCaptioner
 from .cascade import CascadeTranscriber
 from .figures import crop_figures
+from .orientation import recover_orientations
 from .regions import render_transcript
 from .result import TranscribedPage, TranscribedPages, pages_from_embed_server_response
 
@@ -77,7 +78,11 @@ class EmbedServerTranscriptionService(TranscriptionService):
         result = await self._embed.transcribe_pages(
             images_b64, system_prompt=system_prompt, max_tokens=max_tokens,
         )
-        return pages_from_embed_server_response(result)
+        async def retry(image):
+            response = await self._embed.transcribe_pages(
+                [image], system_prompt=system_prompt, max_tokens=max_tokens)
+            return pages_from_embed_server_response(response)
+        return await recover_orientations(images_b64, pages_from_embed_server_response(result), retry)
 
 
 class DirectTranscriptionService(TranscriptionService):
@@ -121,6 +126,9 @@ class DirectTranscriptionService(TranscriptionService):
     ) -> list[TranscribedPage]:
         del max_tokens  # per-provider; see the class docstring
         pages = await self._cascade.transcribe_pages(images_b64, system_prompt=system_prompt)
+        async def retry(image):
+            return await self._cascade.transcribe_pages([image], system_prompt=system_prompt)
+        pages = await recover_orientations(images_b64, pages, retry)
         if self._captioner is None:
             return pages
         # Pages captioned in parallel; each page's figures are bounded by the

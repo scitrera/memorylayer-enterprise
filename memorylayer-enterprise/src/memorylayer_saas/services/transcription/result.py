@@ -56,6 +56,8 @@ class TranscribedPage:
     raw_content: str = ""
     provider: str = ""
     output_contract: str = ""
+    #: Counterclockwise rotation used for OCR; regions are mapped to the original image.
+    rotation_degrees: int = 0
 
     @property
     def figures(self) -> tuple[PageRegion, ...]:

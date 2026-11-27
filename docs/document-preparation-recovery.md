@@ -33,3 +33,20 @@ Document metadata updates map the public `metadata` field to the SQLAlchemy
 `meta` column before attribute lookup. Looking up `metadata` first accidentally
 matches SQLAlchemy's inherited schema object and loses JSONB recovery counters.
 A real ORM round-trip regression test covers this mapping.
+
+## Whole-page orientation recovery
+
+When the configured OCR provider chain fails with a token limit, empty output or
+repetitive output, ingestion retries the complete page at 180°, then 90° and 270°
+counterclockwise, stopping at the first usable transcript. Successful pages incur
+no extra requests. There is no tiling, no output-budget change and no additional
+orientation model dependency. Existing provider concurrency limits still apply.
+Transport/auth/provider outages do not trigger extra orientation attempts.
+
+The stored source image remains unchanged. Recovered layout boxes are mapped back
+to its coordinate system before figure cropping or source highlighting. Layout
+metadata records `ocr_rotation_degrees` and the raw OCR coordinate space; saved raw
+output retains the provider's actual rotated-image coordinates. Page diagnostics
+record each recovery angle. This is bounded recovery, not a guarantee that every
+scan is legible; the existing page-attempt budget and actionable failure reporting
+still apply if all orientations fail.
