@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 
 class MintUploadURLReq(BaseModel):
+    multipart: bool = False
     """Request a presigned upload URL."""
     workspace_id: str = Field(..., description="Target workspace")
     filename: str = Field(..., description="Original filename")
@@ -38,7 +39,16 @@ class MintUploadURLReq(BaseModel):
     )
 
 
+class UploadPart(BaseModel):
+    number: int = Field(..., ge=1, le=10000)
+    offset: int = Field(..., ge=0)
+    size: int = Field(..., gt=0)
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
 class UploadURLResponse(BaseModel):
+    parts: list[UploadPart] = Field(default_factory=list)
     """Presigned upload URL with instructions.
 
     Callers branch on ``method``:

@@ -47,6 +47,7 @@ class UrlMinter:
         source_path: Optional[str] = None,
         size_bytes: Optional[int] = None,
         metadata: Optional[dict] = None,
+        multipart: bool = False,
     ) -> dict:
         """Mint a presigned upload URL.
 
@@ -82,11 +83,19 @@ class UrlMinter:
             ``expires_at``, ``blob_key``, ``vfs_ref``.
         """
         blob_key = f"{workspace_id}/{connector_id}/{uuid4().hex[:12]}/{filename}"
+        options = {}
+        if multipart and size_bytes is not None and size_bytes > 32 * 1024 * 1024:
+            if size_bytes > 512 * 1024 * 1024:
+                raise ValueError("Upload exceeds the 512 MiB limit")
+            # Only opt in on a backend with durable staged multipart support.
+            if getattr(self._blob_store, "supports_multipart", False):
+                options = {"size_bytes": size_bytes, "part_size": 16 * 1024 * 1024}
         result = await self._blob_store.generate_upload_url(
             key=blob_key,
             content_type=content_type,
             ttl_seconds=_UPLOAD_TTL_S,
             method=method,
+            **options,
         )
         result["blob_key"] = blob_key
 

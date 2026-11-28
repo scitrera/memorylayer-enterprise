@@ -336,12 +336,16 @@ class BlobgwBlobStore:
 
     # -- presigned URL surface (edge) ---------------------------------------
 
+    supports_multipart = True
+
     async def generate_upload_url(
         self,
         key: str,
         content_type: Optional[str] = None,
         ttl_seconds: int = _DEFAULT_UPLOAD_TTL_S,
         method: str = "POST",
+        size_bytes: Optional[int] = None,
+        part_size: Optional[int] = None,
     ) -> dict:
         """Generate a presigned upload URL resolved server-side via the edge.
 
@@ -357,17 +361,22 @@ class BlobgwBlobStore:
         always advertises ``method="PUT"`` accordingly.
         """
         ref = self._full_key(key)
+        multipart = part_size is not None
+        if multipart and (not size_bytes or size_bytes < 1 or size_bytes > 512 * 1024 * 1024):
+            raise ValueError("Multipart upload requires a size within 512 MiB")
 
         cap = await self._mint_capability(
             "STAGE",
             ref,
             content_type=content_type,
             ttl_seconds=ttl_seconds,
+            max_size=size_bytes if multipart else None,
         )
         staged_url = self._absolute(cap["capability_url"])
 
         async with self._http() as http:
-            resp = await http.post(staged_url)
+            body = {"json": {"size": size_bytes, "part_size": part_size}} if multipart else {}
+            resp = await http.post(staged_url, **body)
             self._raise_for_status(resp, ref)
             staged = resp.json()
 
@@ -378,8 +387,17 @@ class BlobgwBlobStore:
         if content_type:
             headers["Content-Type"] = content_type
 
+        parts = staged.get("parts", [])
+        if multipart and not parts:
+            raise ValueError("Storage does not support multipart uploads yet")
+        # Rewrite each signed part through the same authenticated upload route.
+        # Preserve escaped key/query bytes; no new public route or CORS headers.
+        for part in parts:
+            if self._upload_public_url:
+                signed = urlsplit(part["url"])
+                part["url"] = self._upload_public_url + signed.path + ("?" + signed.query if signed.query else "")
         upload_url = staged["upload_url"]
-        if self._upload_public_url:
+        if self._upload_public_url and upload_url:
             # The operator's proxy must restore the original S3 Host and remove
             # only this prefix. Keep the signed path/query bytes unchanged.
             signed = urlsplit(upload_url)
@@ -389,7 +407,7 @@ class BlobgwBlobStore:
         # route. Both URLs retain exactly the same presigned path and query;
         # this does not mint additional authority or accept a caller-chosen host.
         internal_url = None
-        if self._upload_internal_url:
+        if self._upload_internal_url and upload_url:
             signed = urlsplit(staged["upload_url"])
             internal_url = self._upload_internal_url + signed.path + ("?" + signed.query if signed.query else "")
 
@@ -397,6 +415,7 @@ class BlobgwBlobStore:
             "method": "PUT",
             "url": upload_url,
             "internal_url": internal_url,
+            "parts": parts,
             "fields": {},
             "headers": headers,
             "expires_at": expires_at,

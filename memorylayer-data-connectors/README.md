@@ -37,3 +37,17 @@ credentials when running or extending these tests.
 ## License
 
 Copyright (c) 2026 Scitrera. Licensed under [AGPL-3.0-only](LICENSE).
+
+### Browser multipart staging
+
+`POST /v1/urls/upload` accepts opt-in `multipart: true` and `size_bytes`. For the
+blobgw backend, files over 32 MiB receive 16 MiB signed parts in `parts`; the
+single `upload_url` is empty for that response. Each part has a one-based number,
+byte offset/size, URL and headers. The configured authenticated public upload
+proxy is applied independently without changing escaped signing bytes.
+
+Upload every slice before calling the existing VFS finalize endpoint. Storage
+checks the complete part layout and exact declared size before publishing the
+object. The 512 MiB limit applies to opted-in browser uploads. Other callers and
+backends retain single-request behavior. Deploy multipart-capable blobgw and
+blobgw-edge together before enabling these clients; both own pending-ref cleanup.

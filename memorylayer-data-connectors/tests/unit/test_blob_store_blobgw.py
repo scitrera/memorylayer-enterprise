@@ -651,3 +651,47 @@ async def test_absolute_fetch_capability_preserves_legacy_or_uses_explicit_proxy
     url,headers,_=await store.generate_fetch_url("object")
     assert url==expected
     assert headers=={}
+
+@pytest.mark.asyncio
+async def test_multipart_preserves_signed_parts_and_capability_ceiling():
+    backend = _FakeBackend()
+    seen = []
+    original = backend.handler
+    def handler(req):
+        if req.url.path.startswith('/staged/'):
+            body = json.loads(req.content)
+            assert body == {'size': 40 * 1024 * 1024, 'part_size': 16 * 1024 * 1024}
+            return httpx.Response(200, json={
+                'upload_url': '', 'expires_at': '2030-01-01T00:00:00Z',
+                'parts': [{'number': 1, 'offset': 0, 'size': 16 * 1024 * 1024,
+                           'url': 'https://s3.test/bucket/A%2BB.pdf?partNumber=1&uploadId=abc%2Bxyz&sig=test',
+                           'headers': {}}],
+            })
+        seen.append(req)
+        return original(req)
+    s = BlobgwBlobStore(internal_url=INTERNAL, edge_url=EDGE, domain=DOMAIN,
+        public_url=PUBLIC, service_id=SERVICE_ID, upload_public_url='https://tenant.test/storage/demo/uploads',
+        upload_internal_url='http://internal.test/uploads')
+    s._transport = httpx.MockTransport(handler)
+    result = await s.generate_upload_url('ws/manual/file.pdf', size_bytes=40 * 1024 * 1024, part_size=16 * 1024 * 1024)
+    assert result['url'] == '' and result['internal_url'] is None
+    assert result['parts'][0]['url'] == 'https://tenant.test/storage/demo/uploads/bucket/A%2BB.pdf?partNumber=1&uploadId=abc%2Bxyz&sig=test'
+    mint = json.loads(seen[0].content)
+    assert mint['op'] == 'STAGE' and mint['max_size'] == 40 * 1024 * 1024
+
+@pytest.mark.asyncio
+async def test_url_minter_multipart_is_opt_in_and_preserves_expected_size():
+    from unittest.mock import AsyncMock
+    blob = AsyncMock()
+    blob.supports_multipart = True
+    blob.generate_upload_url.return_value = {'method': 'PUT', 'url': '', 'parts': []}
+    catalog = AsyncMock()
+    catalog.register.return_value = VfsEntry(vfs_ref='vfs_synthetic', workspace_id='ws', connector_id='manual_upload', source_path='file.pdf', content_hash='')
+    minter = UrlMinter(blob, catalog)
+    for enabled, size, expected in [(False, 130128282, {}), (True, 100, {}), (True, 130128282, {'size_bytes': 130128282, 'part_size': 16 * 1024 * 1024})]:
+        await minter.mint_upload_url('ws', 'file.pdf', size_bytes=size, multipart=enabled)
+        args = blob.generate_upload_url.call_args.kwargs
+        assert {key: args[key] for key in ('size_bytes', 'part_size') if key in args} == expected
+        assert catalog.register.call_args.kwargs['size_bytes'] == size
+    with pytest.raises(ValueError, match='512'):
+        await minter.mint_upload_url('ws', 'file.pdf', size_bytes=512 * 1024 * 1024 + 1, multipart=True)

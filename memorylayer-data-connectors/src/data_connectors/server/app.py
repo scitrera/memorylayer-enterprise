@@ -678,6 +678,7 @@ async def mint_upload_url(request: MintUploadURLReq, http_request: Request) -> U
         source_path=request.source_path,
         size_bytes=request.size_bytes,
         metadata=request.metadata,
+        multipart=request.multipart,
     )
     return UploadURLResponse(
         method=result["method"],
@@ -688,6 +689,7 @@ async def mint_upload_url(request: MintUploadURLReq, http_request: Request) -> U
         fields=result.get("fields", {}),
         headers=result.get("headers", {}),
         expires_at=result["expires_at"],
+        parts=result.get("parts", []),
     )
 
 
