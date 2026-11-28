@@ -659,6 +659,8 @@ async def test_multipart_preserves_signed_parts_and_capability_ceiling():
     original = backend.handler
     def handler(req):
         if req.url.path.startswith('/staged/'):
+            assert req.headers['X-Auth-Tenant-ID'] == DOMAIN
+            assert req.headers['X-Scitrera-User'] == SERVICE_ID
             body = json.loads(req.content)
             assert body == {'size': 40 * 1024 * 1024, 'part_size': 16 * 1024 * 1024}
             return httpx.Response(200, json={
@@ -678,6 +680,7 @@ async def test_multipart_preserves_signed_parts_and_capability_ceiling():
     assert result['parts'][0]['url'] == 'https://tenant.test/storage/demo/uploads/bucket/A%2BB.pdf?partNumber=1&uploadId=abc%2Bxyz&sig=test'
     mint = json.loads(seen[0].content)
     assert mint['op'] == 'STAGE' and mint['max_size'] == 40 * 1024 * 1024
+    assert mint['require_auth'] is True and mint['ttl_seconds'] == 3600
 
 @pytest.mark.asyncio
 async def test_url_minter_multipart_is_opt_in_and_preserves_expected_size():

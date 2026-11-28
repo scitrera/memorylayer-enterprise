@@ -371,11 +371,17 @@ class BlobgwBlobStore:
             content_type=content_type,
             ttl_seconds=ttl_seconds,
             max_size=size_bytes if multipart else None,
+            # Bind multipart staging to our service identity, allowing the
+            # auth-bound TTL (up to one hour) instead of the five-minute
+            # shareable-link ceiling. Only signed part URLs reach the browser.
+            require_auth=multipart,
         )
         staged_url = self._absolute(cap["capability_url"])
 
         async with self._http() as http:
             body = {"json": {"size": size_bytes, "part_size": part_size}} if multipart else {}
+            if multipart:
+                body["headers"] = self._identity_header()
             resp = await http.post(staged_url, **body)
             self._raise_for_status(resp, ref)
             staged = resp.json()
