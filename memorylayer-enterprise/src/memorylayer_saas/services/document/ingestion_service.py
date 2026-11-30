@@ -962,7 +962,8 @@ class DocumentIngestionService:
             )
 
         source_bytes = await self._blob.retrieve_file(doc.storage_path)
-        source_ext = _OFFICE_DOCUMENT_TYPES[doc.document_type]
+        from .office_convert import office_source_extension
+        source_ext = office_source_extension(doc.filename, _OFFICE_DOCUMENT_TYPES[doc.document_type])
         pdf_bytes = await convert_office_bytes_to_pdf(source_bytes, source_ext)
 
         self.logger.info(

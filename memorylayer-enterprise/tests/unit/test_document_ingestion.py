@@ -992,6 +992,12 @@ class TestRenderOfficePages:
         "doc_type, filename, source_ext",
         [
             (DocumentType.DOCX, "report.docx", "docx"),
+            (DocumentType.TEXT, "legacy contract.DOC", "doc"),
+            (DocumentType.TEXT, "legacy.docx", "docx"),
+            (DocumentType.TEXT, "notes.txt", "txt"),
+            (DocumentType.MARKDOWN, "notes.md", "txt"),
+            (DocumentType.TEXT, "unknown.bin", "txt"),
+            (DocumentType.TEXT, "report.doc.exe", "txt"),
             (DocumentType.PPTX, "slides.pptx", "pptx"),
             (DocumentType.HTML, "page.html", "html"),
         ],

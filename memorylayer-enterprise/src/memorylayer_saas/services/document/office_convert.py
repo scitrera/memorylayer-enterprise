@@ -43,7 +43,19 @@ _DEFAULT_SOFFICE_TIMEOUT = 120
 
 # Extensions we know how to hand to LibreOffice.  Keyed by the lowercase
 # extension (no leading dot) so callers can map a DocumentType to a suffix.
-SUPPORTED_OFFICE_EXTENSIONS = ("html", "htm", "docx", "pptx", "txt")
+SUPPORTED_OFFICE_EXTENSIONS = ("html", "htm", "doc", "docx", "pptx", "txt")
+
+
+def office_source_extension(filename: str, fallback: str) -> str:
+    """Preserve known upload formats even for legacy generic TEXT records.
+
+    Connector ingestion historically classified .doc as TEXT. Renaming those
+    bytes to .txt forces LibreOffice's text importer instead of its Word filter.
+    Only recognized suffixes affect conversion; the original name is never used
+    as a temporary path, and markdown retains the existing plain-text fallback.
+    """
+    suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    return suffix if suffix in SUPPORTED_OFFICE_EXTENSIONS else fallback
 
 
 class OfficeConversionError(RuntimeError):
