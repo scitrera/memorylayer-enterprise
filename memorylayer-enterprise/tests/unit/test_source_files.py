@@ -168,3 +168,20 @@ async def test_endpoint_authorizes_owning_workspace_before_export(denied, wrong_
             export.assert_awaited_once()
     if not wrong_doc:
         authz.require_authorization.assert_awaited_once_with(ctx, "documents", "read", workspace_id="owned")
+
+
+@pytest.mark.asyncio
+async def test_large_image_capability_preserves_original_bytes_and_hash():
+    import random
+    image = Image.frombytes('RGB', (1600, 1200), random.Random(17).randbytes(1600 * 1200 * 3))
+    output = io.BytesIO()
+    image.save(output, format='PNG', compress_level=0)
+    data = output.getvalue()
+    assert 5 * 1024 * 1024 < len(data) <= source_files.MAX_IMAGE_BYTES
+    blob = SimpleNamespace(retrieve_file=AsyncMock(return_value=data))
+    storage = SimpleNamespace(get_page=AsyncMock(return_value=page()))
+    result = await source_files.export_page(Variables(), SimpleNamespace(tenant_id='jgl'), page(), blob, 'image')
+    actual, mime = await source_files.redeem_page(Variables(), token(result), storage, blob)
+    assert actual == data and mime == 'image/png'
+    assert result['sha256'] == hashlib.sha256(data).hexdigest()
+    assert len(json.dumps(result)) < 1600 and 'data_base64' not in result

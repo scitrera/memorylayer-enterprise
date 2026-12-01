@@ -259,13 +259,26 @@ class WorkerRunner:
             task_payload.setdefault("_task_metadata", dict(assignment.metadata))
 
         self._logger.info("Executing native task %s (type=%s)", task_id, task_type)
+        from memorylayer_server.services.tasks.aether import claim_task_execution, report_execution_progress
+
         try:
+            if not await claim_task_execution(self._client, aether_task_id, self._logger):
+                return
+            await report_execution_progress(
+                self._client, aether_task_id, assignment.metadata, "running", self._logger
+            )
             await handler(self._v, task_payload)
             self._logger.info("Native task %s completed successfully", task_id)
-            await self._report_task_completed(aether_task_id)
+            if await self._report_task_completed(aether_task_id):
+                await report_execution_progress(
+                    self._client, aether_task_id, assignment.metadata, "completed", self._logger
+                )
         except Exception as exc:
             self._logger.error("Native task %s failed", task_id, exc_info=True)
-            await self._report_task_failed(aether_task_id, str(exc))
+            if await self._report_task_failed(aether_task_id, str(exc)):
+                await report_execution_progress(
+                    self._client, aether_task_id, assignment.metadata, "failed", self._logger
+                )
         finally:
             # Hand the task's peak allocation back to the OS before going idle,
             # so RSS reflects the worker's steady state rather than its
@@ -273,31 +286,41 @@ class WorkerRunner:
             # processed document may have allocated just as much.
             _malloc_trim()
 
-    async def _report_task_completed(self, aether_task_id: str) -> None:
-        """Report task completion to Aether. Best-effort."""
+    async def _report_task_completed(self, aether_task_id: str) -> bool:
+        """Return whether Aether acknowledged completion; failures are logged."""
         if not aether_task_id or self._client is None:
-            return
+            return False
         try:
-            await self._client.complete_task(aether_task_id, timeout=5.0)
+            response = await self._client.complete_task(aether_task_id, timeout=5.0)
+            if response is None or not response.success:
+                self._logger.warning("Aether did not acknowledge task %s as completed", aether_task_id)
+                return False
+            return True
         except Exception:
             self._logger.warning(
                 "Failed to report task %s as completed to Aether",
                 aether_task_id,
                 exc_info=True,
             )
+            return False
 
-    async def _report_task_failed(self, aether_task_id: str, reason: str = "") -> None:
-        """Report task failure to Aether. Best-effort."""
+    async def _report_task_failed(self, aether_task_id: str, reason: str = "") -> bool:
+        """Return whether Aether acknowledged failure; failures are logged."""
         if not aether_task_id or self._client is None:
-            return
+            return False
         try:
-            await self._client.fail_task(aether_task_id, reason=reason, timeout=5.0)
+            response = await self._client.fail_task(aether_task_id, reason=reason, timeout=5.0)
+            if response is None or not response.success:
+                self._logger.warning("Aether did not acknowledge task %s as failed", aether_task_id)
+                return False
+            return True
         except Exception:
             self._logger.warning(
                 "Failed to report task %s as failed to Aether",
                 aether_task_id,
                 exc_info=True,
             )
+            return False
 
     # ------------------------------------------------------------------
     # Run loop

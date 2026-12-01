@@ -90,7 +90,7 @@ class TestScheduleTask:
 
         call_args = mock_client.create_task.call_args
         assert call_args.kwargs["task_type"] == "memorylayer-task.decay_memories"
-        assert call_args.kwargs["workspace"] == "prod"
+        assert call_args.kwargs["workspace"] == "ws-1"
 
     @pytest.mark.asyncio
     async def test_metadata_contains_task_id(self, mock_variables):
@@ -124,7 +124,7 @@ class TestScheduleTask:
         assert isinstance(call_args.kwargs["payload"], bytes)
 
     @pytest.mark.asyncio
-    async def test_task_status_transitions_to_running(self, mock_variables):
+    async def test_created_task_stays_pending_until_claimed(self, mock_variables):
         service = _make_service(mock_variables)
         _attach_mock_client(service)
 
@@ -133,7 +133,7 @@ class TestScheduleTask:
             payload={},
         )
         status = await service.get_task_status(task_id)
-        assert status == TaskStatus.RUNNING
+        assert status == TaskStatus.PENDING
 
     @pytest.mark.asyncio
     async def test_returns_empty_string_when_disabled(self, mock_variables):

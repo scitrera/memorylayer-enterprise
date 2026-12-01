@@ -310,3 +310,49 @@ class TestCLI:
 
         assert result.exit_code == 0
         assert "all" in result.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", [True, False, None])
+async def test_worker_claims_before_running_document_handler(claim):
+    """Dedicated workers obey the same admission/terminal rules as in-process workers."""
+    runner = WorkerRunner(v=MagicMock())
+    runner._client = AsyncMock()
+    runner._client.claim_task.return_value = None if claim is None else SimpleNamespace(success=claim)
+    runner._client.complete_task.return_value = SimpleNamespace(success=True)
+    runner._client.fail_task.return_value = SimpleNamespace(success=True)
+
+    async def handle(v, payload):
+        runner._client.claim_task.assert_awaited_once_with("atask_aether123", timeout=5.0)
+
+    handler = AsyncMock(side_effect=handle)
+    runner._handlers = {"document_transcribe": handler}
+    task = _make_task_assignment(task_type="memorylayer-task.document_transcribe", metadata={
+        "title": "Transcribing document pages", "visibility": "workspace", "task_class": "batch"})
+    await runner._handle_task_assignment(task)
+    if claim:
+        handler.assert_awaited_once()
+        runner._client.complete_task.assert_awaited_once()
+        assert [c.kwargs["state"] for c in runner._client.report_progress.call_args_list] == ["running", "completed"]
+    else:
+        handler.assert_not_awaited()
+        runner._client.complete_task.assert_not_awaited()
+        if claim is False:
+            runner._client.fail_task.assert_not_awaited()
+            runner._client.report_progress.assert_not_awaited()
+        else:
+            runner._client.fail_task.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_broadcast_unacknowledged_completion():
+    runner = WorkerRunner(v=MagicMock())
+    runner._client = AsyncMock()
+    runner._client.claim_task.return_value = SimpleNamespace(success=True)
+    runner._client.complete_task.return_value = None
+    runner._handlers = {"document_transcribe": AsyncMock()}
+    task = _make_task_assignment(task_type="memorylayer-task.document_transcribe", metadata={
+        "title": "Transcribing document pages", "visibility": "workspace", "task_class": "batch"})
+    await runner._handle_task_assignment(task)
+    assert [c.kwargs["state"] for c in runner._client.report_progress.call_args_list] == ["running"]
+    runner._client.fail_task.assert_not_awaited()

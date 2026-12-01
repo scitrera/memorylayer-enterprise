@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from PIL import Image
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# Canonical HTTP/task-local bytes; model previews have a separate 5 MiB limit.
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 CAP_TTL = 120
 _PROCESS_KEY = secrets.token_bytes(32)
