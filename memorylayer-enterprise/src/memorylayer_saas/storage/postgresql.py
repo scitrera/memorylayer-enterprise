@@ -5601,9 +5601,11 @@ class PostgreSQLBackend(ColdTierStorageBackend):
                         DocumentModel.id == document_id,
                         DocumentModel.workspace_id == workspace_id,
                         or_(
-                            DocumentModel.status != processing,
-                            DocumentModel.processing_started_at.is_(None),
-                            DocumentModel.processing_started_at < cutoff,
+                            DocumentModel.status.notin_([
+                                processing, DocumentStatus.PENDING.value, DocumentStatus.PENDING_FETCH.value,
+                            ]),
+                            and_(DocumentModel.status == processing, DocumentModel.processing_started_at.is_(None)),
+                            func.coalesce(DocumentModel.processing_started_at, DocumentModel.created_at) < cutoff,
                         ),
                     )
                 )
@@ -5665,6 +5667,37 @@ class PostgreSQLBackend(ColdTierStorageBackend):
                 return None
 
             return self._document_model_to_domain(doc_model)
+
+    async def find_reusable_documents(self, workspace_id: str, content_hash: str) -> list[Document]:
+        """Internal ingestion cache: completed equal bytes in this tenant only.
+
+        Authoritative workspace ownership is required on BOTH sides. Older
+        documents may carry a default tenant_id, which must never be used to
+        infer sharing. No caller-supplied tenant ID is accepted.
+        """
+        target = aliased(WorkspaceModel)
+        async with self._session_factory() as session:
+            result = await session.execute(
+                select(DocumentModel)
+                .join(WorkspaceModel, DocumentModel.workspace_id == WorkspaceModel.id)
+                .join(target, and_(target.id == workspace_id, target.tenant_id == WorkspaceModel.tenant_id))
+                .where(DocumentModel.content_hash == content_hash,
+                       DocumentModel.workspace_id != workspace_id,
+                       DocumentModel.status == DocumentStatus.COMPLETED.value,
+                       DocumentModel.page_count > 0, func.trim(target.tenant_id) != "")
+                .order_by(DocumentModel.processing_completed_at.desc(), DocumentModel.id).limit(8)
+            )
+            return [self._document_model_to_domain(row) for row in result.scalars().all()]
+
+    async def get_reusable_document_pages(self, document_id: str, workspace_id: str) -> list[DocumentPage]:
+        """Read extraction only; do not load large per-page vector tensors."""
+        page = DocumentPageModel
+        async with self._session_factory() as session:
+            result = await session.execute(select(
+                page.id, page.document_id, page.workspace_id, page.page_no,
+                page.image_storage_path, page.transcript, page.transcript_model, page.meta.label("metadata"),
+            ).where(page.document_id == document_id, page.workspace_id == workspace_id).order_by(page.page_no))
+            return [DocumentPage(**row) for row in result.mappings().all()]
 
     async def find_document_by_vfs_ref(
         self, vfs_ref: str

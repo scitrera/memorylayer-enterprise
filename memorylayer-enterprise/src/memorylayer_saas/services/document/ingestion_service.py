@@ -540,6 +540,14 @@ class DocumentIngestionService:
             # render phase can re-create pages without violating the
             # uq_document_page (document_id, page_no) constraint.
             await self._clear_derived_state(doc)
+            # An explicit full reprocess must not return the cached result the
+            # operator intended to replace; interrupted recovery retains this.
+            from .reuse import PROFILE_KEY, REUSE_KEY
+            meta = dict(doc.metadata)
+            meta.pop(PROFILE_KEY, None)
+            meta.pop(REUSE_KEY, None)
+            meta["processing_reuse_disabled"] = True
+            await self._storage.update_document(doc.id, metadata=meta)
             await self._storage.update_document(
                 document_id,
                 status=DocumentStatus.PENDING.value,
@@ -927,6 +935,20 @@ class DocumentIngestionService:
             OfficeConversionError: If LibreOffice conversion is unavailable or
                 fails for an office/text document.
         """
+        from .reuse import PROFILE_KEY, extraction_profile, reuse_document_pages
+        profile = extraction_profile(self._v, doc)
+        # Do not label partially surviving old pages with a new processing
+        # profile during gap recovery. They may have been made by older models.
+        existing_pages = await self._storage.get_pages(doc.id, doc.workspace_id)
+        if not existing_pages:
+            reused = await reuse_document_pages(self, doc, profile)
+            meta = dict(doc.metadata)
+            meta[PROFILE_KEY] = profile
+            await self._storage.update_document(doc.id, metadata=meta)
+            doc.metadata = meta
+            if reused is not None:
+                return reused
+
         if doc.document_type == DocumentType.PDF:
             return await self._render_pdf_pages(doc)
 

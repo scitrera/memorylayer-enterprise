@@ -18,7 +18,7 @@ Two modes, by payload:
    A complete, fact-complete doc is a NO-OP. The manual "heal this doc."
 
 2. **Scheduled sweep** ``{workspace_id}`` or ``{}`` (global) — over each target
-   workspace, list ``{PARTIAL, FAILED}`` documents PLUS stale-``PROCESSING`` ones
+   workspace, list ``{PARTIAL, FAILED}`` documents PLUS stale-``PROCESSING``/``PENDING``/``PENDING_FETCH`` ones
    (``processing_started_at`` older than the freshness TTL — the crashed-worker
    backstop), bounded per status/workspace by
    ``MEMORYLAYER_DOC_VERIFY_BATCH_LIMIT``. Gap-analyze each and resume the
@@ -243,6 +243,12 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
             )
             return "skip", 0
 
+        # A slow but live renderer/OCR task must not be replayed just because
+        # the document timestamp is old. Fail closed if ownership is unknown.
+        ownership = getattr(task_service, "has_active_document_tasks", None)
+        if ownership is not None and await ownership(doc.workspace_id, doc.id):
+            return "skip", 0
+
         meta = dict(doc.metadata or {})
 
         # Sweep-only: enforce per-doc cross-run reprocess cap.  An operator
@@ -426,7 +432,7 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
     async def _collect_sweep_candidates(
         self, storage, workspace_id: str, ttl: int, limit: int, logger,
     ) -> list:
-        """Gather PARTIAL/FAILED + stale-PROCESSING docs for a workspace.
+        """Gather PARTIAL/FAILED + stale in-flight docs for a workspace.
 
         Bounded by ``limit`` per status (no silent truncation — a full batch is
         logged so an operator can tell the sweep is saturated). De-dupes by id.
@@ -436,7 +442,7 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
         seen: set[str] = set()
         candidates: list = []
 
-        statuses = list(_SWEEP_TERMINAL_STATUSES) + [DocumentStatus.PROCESSING]
+        statuses = list(_SWEEP_TERMINAL_STATUSES) + list(_INFLIGHT_STATUSES)
         for st in statuses:
             docs, total = await storage.list_documents(
                 workspace_id, status=st.value, limit=limit,
@@ -449,7 +455,7 @@ class DocVerifyTaskHandler(TaskHandlerPlugin):
                 )
             for doc in docs:
                 # Stale-PROCESSING only: a FRESH PROCESSING doc is in-flight.
-                if st == DocumentStatus.PROCESSING and _is_fresh(doc, ttl):
+                if st in _INFLIGHT_STATUSES and _is_fresh(doc, ttl):
                     continue
                 # Never re-scan a doc already marked terminally failed.
                 if (doc.metadata or {}).get("reconcile_terminal"):

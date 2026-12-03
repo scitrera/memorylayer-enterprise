@@ -35,3 +35,32 @@ release and set the migration path overrides documented in the development guide
 
 Copyright (c) 2026 Scitrera. Licensed under [AGPL-3.0-only](LICENSE).
 The separate MemoryLayer core and RPG dependencies retain Apache-2.0.
+
+
+### Tenant-scoped extraction reuse and ingestion handoffs
+
+The ingestion service can reuse complete rendering/OCR artifacts for byte-identical
+uploads in another workspace of the same tenant. It resolves both workspace owners
+from storage, creates independent destination page/blob records, rebinds VFS
+provenance, and rebuilds embeddings/search memories in the destination workspace.
+Document metadata, reviewed results and workspace access grants are not shared.
+Missing or incompatible artifacts fall back to ordinary ingestion; full explicit
+reprocessing bypasses reuse. Cross-tenant reuse is never permitted.
+
+Configuration:
+
+- `MEMORYLAYER_DOCUMENT_REUSE_ENABLED=true` enables compatible extraction reuse.
+- `MEMORYLAYER_DOCUMENT_REUSE_REVISION=1` is the compatibility epoch. Bump it when
+  hosted OCR changes must invalidate old output; local prompt/render/provider
+  configuration also contributes to the recorded fingerprint.
+- `MEMORYLAYER_DOCUMENT_REUSE_LEGACY=false` is the safe default. An operator can
+  enable reuse of previously completed default-prompt artifacts without a recorded
+  fingerprint for epoch `1` after confirming compatibility for that installation.
+- `MEMORYLAYER_DOC_VERIFY_INTERVAL` controls reconciliation frequency (seconds).
+  Stale pending uploads are now included. Active Aether tasks block replay even
+  beyond the freshness window; inability to inspect ownership also blocks replay.
+
+Deploy with the corresponding MemoryLayer core acknowledged-task creation change
+and tenant-scoped workspace task RW grant for the MemoryLayer service. Task
+creation failures must propagate rather than being mistaken for a successful
+handoff. Existing workspace and checked VFS permissions remain in force.

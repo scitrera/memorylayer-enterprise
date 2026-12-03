@@ -116,6 +116,7 @@ def _make_storage(*, pages=None, mem_page_ids=None, document_memories=None,
 def _make_task_service():
     ts = AsyncMock()
     ts.schedule_task = AsyncMock(return_value=None)
+    ts.has_active_document_tasks = AsyncMock(return_value=False)
     return ts
 
 
@@ -619,3 +620,36 @@ async def test_recovery_respects_disabled_fact_decomposition():
     with _patch_exts(storage, task_service):
         await handler.handle(_make_v(), {"workspace_id": "ws_test", "document_id": "doc1", "automatic": True})
     handler._redrive_fact_gaps.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [DocumentStatus.PENDING, DocumentStatus.PENDING_FETCH])
+async def test_sweep_recovers_only_stale_pending_handoff(status):
+    stale = _make_doc(doc_id="old", status=status)
+    stale.created_at = datetime.now(timezone.utc) - timedelta(days=1)
+    fresh = _make_doc(doc_id="fresh", status=status)
+    storage = _make_storage(list_documents_map={status.value: [stale, fresh]})
+    result = await DocVerifyTaskHandler()._collect_sweep_candidates(storage, "ws_test", 900, 100, MagicMock())
+    assert [d.id for d in result] == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_sweep_does_not_replay_slow_active_processing():
+    doc = _make_doc(status=DocumentStatus.PROCESSING,
+                    processing_started_at=datetime.now(timezone.utc) - timedelta(days=1))
+    storage, tasks = _make_storage(), _make_task_service()
+    tasks.has_active_document_tasks.return_value = True
+    result = await DocVerifyTaskHandler()._verify_one(_make_v(), storage, tasks, doc, 900, 3, MagicMock())
+    assert result == ("skip", 0)
+    storage.try_claim_document.assert_not_awaited()
+    tasks.schedule_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unknown_ownership_does_not_replay_document():
+    doc = _make_doc(status=DocumentStatus.FAILED)
+    storage, tasks = _make_storage(), _make_task_service()
+    tasks.has_active_document_tasks.side_effect = ConnectionError("status unavailable")
+    with pytest.raises(ConnectionError):
+        await DocVerifyTaskHandler()._verify_one(_make_v(), storage, tasks, doc, 900, 3, MagicMock())
+    storage.try_claim_document.assert_not_awaited()

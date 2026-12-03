@@ -221,3 +221,17 @@ class TestTryClaimDocument:
         """A claim on a non-existent doc matches nothing (False)."""
         won = await backend.try_claim_document("nope", "ws", TTL)
         assert won is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["pending", "pending_fetch"])
+async def test_pending_claim_protects_fresh_upload_then_recovers_stale(backend, session_factory, state):
+    doc_id = "pending-" + state
+    await _add_doc(session_factory, doc_id=doc_id, workspace_id="ws", status=state)
+    assert not await backend.try_claim_document(doc_id, "ws", TTL)
+    async with session_factory() as session:
+        await session.execute(_sa.update(_DocumentModelSQLite).where(_DocumentModelSQLite.id == doc_id)
+                              .values(created_at=datetime.now(UTC) - timedelta(seconds=TTL + 60)))
+        await session.commit()
+    assert await backend.try_claim_document(doc_id, "ws", TTL)
+    assert not await backend.try_claim_document(doc_id, "ws", TTL)

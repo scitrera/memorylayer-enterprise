@@ -119,7 +119,10 @@ def _make_mock_task_service():
 def _make_mock_ingestion_service():
     svc = MagicMock()
     svc.process_bytes = AsyncMock()
-    svc.store_upload_blob = AsyncMock(side_effect=lambda doc, file_data: doc)
+    def stored(doc, file_data):
+        doc.storage_path = "/blobs/" + doc.workspace_id + "/" + doc.id
+        return doc
+    svc.store_upload_blob = AsyncMock(side_effect=stored)
     return svc
 
 
@@ -764,3 +767,16 @@ async def test_existing_document_link_failure_is_retryable(mock_variables):
         with pytest.raises(ConnectionError, match="link is unconfirmed"):
             await DocAddedTaskHandler().handle(mock_variables, DOC_ADDED_PAYLOAD)
     agent.client.send_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rejected_render_handoff_marks_document_and_job_failed(mock_variables):
+    tasks = _make_mock_task_service()
+    tasks.schedule_task.side_effect = RuntimeError("permission denied")
+    with patch_doc_added(task_service=tasks) as (storage, *_):
+        storage.get_document.return_value = None
+        with pytest.raises(RuntimeError, match="permission denied"):
+            await DocAddedTaskHandler().handle(mock_variables, DOC_ADDED_PAYLOAD)
+        assert any(c.kwargs.get("status") == "failed" and c.kwargs.get("metadata", {}).get("preparation_error")
+                   for c in storage.update_document.call_args_list)
+        assert any(c.kwargs.get("status") == "failed" for c in storage.update_job.call_args_list)

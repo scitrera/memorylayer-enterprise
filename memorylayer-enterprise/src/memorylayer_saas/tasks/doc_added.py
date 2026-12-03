@@ -494,15 +494,7 @@ class DocAddedTaskHandler(TaskHandlerPlugin):
             completion=0.50,
         )
 
-        await task_service.schedule_task(
-            "document_render",
-            {
-                "document_id": doc_id,
-                "job_id": job_id,
-                "workspace_id": workspace_id,
-            },
-            priority=3,
-        )
+        await resume_at(v, task_service, PHASE_RENDER, doc, job_id, logger)
         logger.info(
             "doc_added: scheduled document_render for %s (vfs_ref=%s, job %s)",
             doc_id, vfs_ref, job_id,
@@ -635,12 +627,17 @@ class _ProgressEmitter:
 def _is_fresh(doc, ttl_seconds: int) -> bool:
     """Whether a doc's ``processing_started_at`` is within the freshness window.
 
-    A doc with no ``processing_started_at`` is treated as NOT fresh (re-drivable)
-    so a wedged PENDING/PENDING_FETCH that never started is not blocked forever.
+    Pending uploads without a start time use creation time, so an in-progress
+    initial fetch is protected, but a lost handoff becomes eligible after TTL.
     """
     started = getattr(doc, "processing_started_at", None)
     if started is None:
-        return False
+        # Upload registration precedes fetch/render. Protect a newly created
+        # pending document while that handoff is legitimately in progress.
+        if doc.status in {DocumentStatus.PENDING, DocumentStatus.PENDING_FETCH}:
+            started = getattr(doc, "created_at", None)
+        if started is None:
+            return False
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - started) < timedelta(seconds=ttl_seconds)
@@ -686,16 +683,33 @@ async def resume_at(
         from memorylayer_saas.tasks.document_embed import build_embed_retry_policy
         retry_policy = build_embed_retry_policy()
 
-    await task_service.schedule_task(
-        next_task,
-        {
-            "document_id": doc.id,
-            "job_id": job_id,
-            "workspace_id": doc.workspace_id,
-        },
-        priority=3,
-        retry_policy=retry_policy,
-    )
+    try:
+        if phase == PHASE_RENDER and not doc.storage_path and doc.source_vfs_ref:
+            # A crash can strand registration before the original was stored.
+            # Recover the existing document instead of rendering absent bytes.
+            data = await _fetch_bytes_via_data_connectors(
+                v, doc.source_vfs_ref, doc.workspace_id, logger,
+            )
+            await get_document_ingestion_service(v).store_upload_blob(doc, data)
+        await task_service.schedule_task(
+            next_task,
+            {"document_id": doc.id, "job_id": job_id, "workspace_id": doc.workspace_id},
+            priority=3, retry_policy=retry_policy,
+        )
+    except Exception:
+        # Persist a visible/recoverable failure; never strand a document behind
+        # a parent that reports a successful handoff. Do not persist signed URLs
+        # or arbitrary transport exception bodies in user-visible metadata.
+        storage = get_extension(EXT_STORAGE_BACKEND, v)
+        current = await storage.get_document(doc.id, doc.workspace_id)
+        meta = dict((current or doc).metadata or {})
+        meta["preparation_error"] = {"phase": "schedule", "retryable": True,
+                                     "message": "Document preparation handoff failed; retrying is safe."}
+        await storage.update_document(doc.id, status=DocumentStatus.FAILED.value, metadata=meta)
+        await storage.update_job(job_id, status=JobStatus.FAILED.value,
+                                 completed_at=datetime.now(timezone.utc),
+                                 errors=[{"document_id": doc.id, "error": "Preparation handoff failed"}])
+        raise
     logger.info(
         "resume_at: scheduled %s for doc %s (phase=%s)",
         next_task, doc.id, phase,
