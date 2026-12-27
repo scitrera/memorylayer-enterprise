@@ -101,6 +101,18 @@ paths. Wheel-only automatic discovery of these files is not yet supported.
 For Alembic CLI use, enterprise `migrations/env.py` reads `DATABASE_URL`;
 the running service reads `MEMORYLAYER_POSTGRESQL_URL`.
 
+PostgreSQL `vector(N)` columns take their width from
+`MEMORYLAYER_EMBEDDING_DIMENSIONS`. When it is unset, `N` is the configured
+embedding provider's default (384 for the default `embed_server`, 1536 for
+`openai`). Set it explicitly to your embedding model's output dimension.
+Earlier releases fell back to 1536 for every provider; databases created that
+way must set `MEMORYLAYER_EMBEDDING_DIMENSIONS=1536`. Startup and migrations
+refuse to run when `memories.embedding` does not match the configured width.
+To repair the width with Alembic (a downgrade, `stamp`, or a migration that
+alters the column), set `MEMORYLAYER_SKIP_EMBEDDING_DIMENSION_CHECK=1` for that
+run; startup and migrations then log a warning and skip the check. Unset it
+afterwards.
+
 Data connectors use `DC_POSTGRESQL_URL` and optional `DC_DATABASE_URL` for the
 Alembic CLI. Their migrations are included under `src/data_connectors/db/`.
 Run schema migrations with one owner before starting multiple replicas.
@@ -131,8 +143,8 @@ as a normal pip installation path.
 
 ## Remaining release work
 
-- Choose the first shared container release version for `memorylayer-enterprise`.
-  The image policy is four container images with no PyPI/npm publication.
+- The first shared container release, `v0.0.1`, is published. The image
+  policy is four container images with no PyPI/npm publication.
 - Review the [hosted staging results](CONTAINERS.md#local-validation-and-current-limits).
   All four containers passed hosted amd64/arm64 build and smoke checks.
   Enterprise checks cover its CLI, AGE/RPG import, Python dependency
@@ -147,8 +159,8 @@ as a normal pip installation path.
 - Keep the deployed source revision available at the public target. The admin
   sidebar links to source/license information; image metadata and the OSS
   source record identify build inputs.
-- Run the prepared publishing CI after public release approval and rerun
-  secret and private-data review on the final tracked tree. The staging
-  repository was initialized with reviewed files only and no parent history.
+- Rerun secret and private-data review on each release's tracked tree. The
+  staging repository was initialized with reviewed files only and no parent
+  history.
 
 This source snapshot does not establish that those release gates have passed.
